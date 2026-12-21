@@ -3,12 +3,16 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowRight, CheckCircle2, Loader2, X } from "lucide-react";
+import CityAutocomplete, { type ResolvedLocation } from "@/components/CityAutocomplete";
+import type { CustomField } from "@/lib/careers";
 
 interface Props {
   role: string;
   jobId: string;
   locId?: string;
   workType: "remote" | "hybrid";
+  /** Extra questions set per job in the portal. Empty for most jobs. */
+  customFields?: CustomField[];
   className?: string;
   variant?: "primary" | "secondary";
   isSticky?: boolean;
@@ -19,6 +23,7 @@ export default function ApplyButton({
   jobId,
   locId,
   workType,
+  customFields,
   className = "",
   variant = "primary",
   isSticky = false,
@@ -51,6 +56,7 @@ export default function ApplyButton({
           jobId={jobId}
           locId={locId}
           workType={workType}
+          customFields={customFields}
           onClose={() => setOpen(false)}
         />
       )}
@@ -58,17 +64,32 @@ export default function ApplyButton({
   );
 }
 
+/** Error key for a custom field, prefixed so it can't clash with a standard field. */
+const customFieldErrorKey = (key: string) => `custom_fields.${key}`;
+
+/** Adds https:// when missing. Returns null when the link isn't valid. */
+function normalizeLink(value: string): string | null {
+  const url = /^https?:\/\//i.test(value) ? value : `https://${value}`;
+  try {
+    return new URL(url).hostname.includes(".") ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 function ApplyModal({
   role,
   jobId,
   locId,
   workType,
+  customFields = [],
   onClose,
 }: {
   role: string;
   jobId: string;
   locId?: string;
   workType: "remote" | "hybrid";
+  customFields?: CustomField[];
   onClose: () => void;
 }) {
   const [status, setStatus] = useState<"idle" | "loading" | "success" | "error">("idle");
@@ -79,6 +100,9 @@ function ApplyModal({
   const [num2, setNum2] = useState(0);
   const [businessType, setBusinessType] = useState("");
   const [hasVehicle, setHasVehicle] = useState("");
+  // Keyed by custom field key. Resets per job because the modal unmounts on close.
+  const [customValues, setCustomValues] = useState<Record<string, string>>({});
+  const [location, setLocation] = useState<ResolvedLocation | null>(null);
 
   useEffect(() => {
     setMounted(true);
@@ -131,6 +155,10 @@ function ApplyModal({
       errors.phone = "Please enter a valid phone number (e.g. +1 416 555 0199)";
     }
 
+    if (!location) {
+      errors.residential_location = "Please select your city or province from the list";
+    }
+
     const resume = fd.get("resume") as File | null;
     if (!resume || resume.size === 0) {
       errors.resume = "Please upload a resume";
@@ -173,6 +201,21 @@ function ApplyModal({
         } catch {
           errors.behance_url = "Please enter a valid URL (e.g. https://behance.net/username)";
         }
+      }
+    }
+
+    const customAnswers: [key: string, value: string][] = [];
+    for (const field of customFields) {
+      const value = (customValues[field.key] || "").trim();
+      if (!value) {
+        if (field.required) errors[customFieldErrorKey(field.key)] = `${field.label} is required.`;
+        continue;
+      }
+      const answer = field.type === "link" ? normalizeLink(value) : value;
+      if (answer === null) {
+        errors[customFieldErrorKey(field.key)] = "Please enter a valid link, e.g. https://example.com";
+      } else {
+        customAnswers.push([field.key, answer]);
       }
     }
 
@@ -230,7 +273,18 @@ function ApplyModal({
       fd.append("loc_id", locId);
     }
     fd.append("source", "bridgepoint");
+    customAnswers.forEach(([key, value]) => fd.append(`custom_fields[${key}]`, value));
     fd.set("mobile", phone);
+
+    if (location) {
+      fd.set("city", location.city);
+      fd.set("state", location.state);
+      fd.set("province", location.province);
+      fd.set("state_province", location.state_province);
+      fd.set("country", location.country);
+      fd.set("country_code", location.country_code);
+      fd.set("residential_location", location.residential_location);
+    }
 
     const baseUrl = process.env.NEXT_PUBLIC_PORTAL_BASE_URL || "https://phpstack-1217932-6516253.cloudwaysapps.com";
 
@@ -368,6 +422,22 @@ function ApplyModal({
                     {fieldErrors.phone && <p className="mt-1 text-xs text-red-500">{fieldErrors.phone}</p>}
                   </div>
                 </div>
+
+                <CityAutocomplete
+                  value={location}
+                  onChange={setLocation}
+                  error={fieldErrors.residential_location}
+                  onClearError={() => {
+                    if (fieldErrors.residential_location) {
+                      setFieldErrors((prev) => {
+                        const next = { ...prev };
+                        delete next.residential_location;
+                        return next;
+                      });
+                    }
+                  }}
+                  required
+                />
 
                 {workType === "remote" && (
                   <>
@@ -682,6 +752,34 @@ function ApplyModal({
                     </div>
                   );
                 })()}
+
+                {/* No `name` on these inputs: handleSubmit appends the cleaned values itself. */}
+                {customFields.map((field) => {
+                  const errorKey = customFieldErrorKey(field.key);
+                  const inputId = `custom-field-${field.key}`;
+                  return (
+                    <div key={field.key}>
+                      <label htmlFor={inputId} className="mb-1.5 block text-xs font-semibold text-steel-700">
+                        {field.label} {field.required && <span className="text-red-500">*</span>}
+                      </label>
+                      <input
+                        id={inputId}
+                        {...(field.type === "link"
+                          ? { type: "url", inputMode: "url" as const, placeholder: "https://…" }
+                          : { type: "text", maxLength: 500 })}
+                        required={field.required}
+                        value={customValues[field.key] || ""}
+                        onChange={(e) => {
+                          const { value } = e.target;
+                          setCustomValues((prev) => ({ ...prev, [field.key]: value }));
+                        }}
+                        className={`w-full rounded-lg border ${fieldErrors[errorKey] ? "border-red-500" : "border-steel-200"} bg-steel-50 px-3 py-2.5 text-sm text-navy focus:outline-none focus:ring-2 focus:ring-cyan-500`}
+                      />
+                      {field.help && <p className="mt-1 text-xs text-steel-500">{field.help}</p>}
+                      {fieldErrors[errorKey] && <p className="mt-1 text-xs text-red-500">{fieldErrors[errorKey]}</p>}
+                    </div>
+                  );
+                })}
 
                 <div>
                   <label className="mb-1.5 block text-xs font-semibold text-steel-700">
